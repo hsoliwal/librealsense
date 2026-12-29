@@ -144,7 +144,7 @@ By default, this targets multiple AMD architectures (gfx90a, gfx942, gfx1100, gf
 cmake .. -DBUILD_WITH_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1100
 ```
 
-> **Note:** `BUILD_WITH_CUDA` and `BUILD_WITH_HIP` are mutually exclusive. See [doc/amd-hip-support.md](doc/amd-hip-support.md) for details.
+> **Note:** `BUILD_WITH_CUDA` and `BUILD_WITH_HIP` are mutually exclusive. See [HIP configuration](CMake/hip_config.cmake) for ROCm SDK discovery and [build options](CMake/lrs_options.cmake) for the available flags.
 
 ## Python Packages
 [![pyrealsense2](https://img.shields.io/pypi/v/pyrealsense2.svg?label=pyrealsense2&logo=pypi)](https://pypi.org/project/pyrealsense2/)
