@@ -6,6 +6,7 @@
 #include "core/video.h"
 #include "core/motion-frame.h"
 #include "core/depth-frame.h"
+#include "frame-stride.h"
 #include <src/composite-frame.h>
 #include <src/core/frame-callback.h>
 #include <src/core/frame-processor-callback.h>
@@ -87,6 +88,8 @@ namespace librealsense
                 {
                     if( ! _rum_applied.exchange( true ) )  // first processed frame -> filter actually used
                         rum::hooks::on_filter( get_info( RS2_CAMERA_INFO_NAME ), *( frame_interface * )f.get() );
+                    if( needs_packed_input() )
+                        f = repack_padded_frame( source, f );
                     auto res = process_frame(source, f);
                     if (!res) continue;
                     if (auto composite = res.as<rs2::frameset>())
@@ -575,6 +578,15 @@ namespace librealsense
         configure_processing_callback();
     }
 
+    void interleaved_functional_processing_block::reserve_output_frames( const video_stream_profile_interface & raw )
+    {
+        // The interleaved converter writes both eyes even when the client subscribes to just one.
+        _source.reserve_frame( { _left_target_stream, _left_target_profile_idx, _left_extension_type },
+                               get_image_size( raw.get_width(), raw.get_height(), _left_target_format ) );
+        _source.reserve_frame( { _right_target_stream, _right_target_profile_idx, _right_extension_type },
+                               get_image_size( raw.get_width(), raw.get_height(), _right_target_format ) );
+    }
+
     void interleaved_functional_processing_block::configure_processing_callback()
     {
         // define and set the frame processing callback
@@ -623,6 +635,10 @@ namespace librealsense
                 w, h, w * _left_target_bpp, _left_extension_type);
             rf = source->allocate_video_frame(_right_target_stream_profile, frame, _right_target_bpp,
                 w, h, w * _right_target_bpp, _right_extension_type);
+
+            // The new frames inherit the interleaved source's raw size; report each one's own.
+            static_cast< librealsense::frame * >( lf.frame )->additional_data.raw_size = w * h * _left_target_bpp;
+            static_cast< librealsense::frame * >( rf.frame )->additional_data.raw_size = w * h * _right_target_bpp;
 
             // process the frame
             uint8_t * planes[2];

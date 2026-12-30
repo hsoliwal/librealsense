@@ -6,9 +6,11 @@
 #include <unit-tests/catch.h>
 
 #include <src/ds/d500/mapping-pcl-check.h>
+#include <src/metadata-parser.h>
 #include <rsutils/number/crc32.h>
 
 #include <cstring>
+#include <memory>
 #include <vector>
 
 using namespace librealsense;
@@ -38,6 +40,11 @@ std::vector< uint8_t > make_payload()
 }
 
 uint32_t bit( md_point_cloud_attributes a )
+{
+    return static_cast< uint32_t >( a );
+}
+
+uint32_t bit( md_occupancy_attributes a )
 {
     return static_cast< uint32_t >( a );
 }
@@ -164,6 +171,40 @@ TEST_CASE( "pcl frame check: extended fields" )
     CHECK( check( payload, &bad, s ) == pcl_frame_check::ok );
 }
 
+TEST_CASE( "pcl frame check: segmentation mask" )
+{
+    // A mask shares the point-cloud metadata block, but has one byte per pixel and no point fields
+    pcl_expected e;
+    e.width = W;
+    e.height = H;
+    e.profile_id = 0x0302;
+    e.point_stride = 1;
+    e.points = false;
+
+    pcl_session s;
+    std::vector< uint8_t > payload( W * H, 1 );
+    auto m = make_md( payload, true );  // its point count, stride and format are of a point cloud: not checked
+    m.number_of_3d_vertices = 1;
+    m.point_format = 1;
+    m.profile_id = 0x0302;
+    auto check_mask = [&]( std::vector< uint8_t > const & p, md_point_cloud const & md )
+    {
+        return check_pcl_frame( p.data(), p.size(), reinterpret_cast< const uint8_t * >( &md ), sizeof( md ), e, s );
+    };
+    CHECK( check_mask( payload, m ) == pcl_frame_check::ok );
+
+    auto bad = m;
+    bad.profile_id = 0x0102;  // Labeled PCL at the same resolution and rate
+    CHECK( check_mask( payload, bad ) == pcl_frame_check::profile_mismatch );
+
+    bad = m;
+    bad.payload_crc32 ^= 1;
+    CHECK( check_mask( payload, bad ) == pcl_frame_check::crc_mismatch );
+
+    payload.push_back( 0 );
+    CHECK( check_mask( payload, m ) == pcl_frame_check::size_mismatch );
+}
+
 TEST_CASE( "pcl frame check: stream generation" )
 {
     pcl_session s;
@@ -180,4 +221,129 @@ TEST_CASE( "pcl frame check: stream generation" )
     CHECK( s.generation == 8 );
     CHECK( check( payload, &m, s ) == pcl_frame_check::ok );
     CHECK( s.restarts == 1 );
+}
+
+TEST_CASE( "pcl metadata parsers: 0x00020002 fields" )
+{
+    md_point_cloud m;
+    std::memset( &m, 0, sizeof( m ) );
+    m.header.md_type_id = md_type::META_DATA_INTEL_POINT_CLOUD_ID;
+    m.header.md_size = sizeof( m );
+    m.version = 0x00020002;
+    m.color_frame_counter = 1000;
+    m.color_sync_delta_us = -1234;
+    m.segmentation_mode = 1;
+    m.segmentation_classes = 0x05;
+    m.occlusion_removal = 1;
+
+    // Same offset and parsers as d500_depth_mapping::register_point_cloud_metadata()
+    auto const offset = metadata_raw_mode_offset + offsetof( md_mapping_mode, intel_point_cloud );
+    struct entry
+    {
+        std::shared_ptr< md_attribute_parser_base > parser;
+        rs2_metadata_type expected;
+    };
+    std::vector< entry > entries = {
+        { make_attribute_parser( &md_point_cloud::color_frame_counter, md_point_cloud_attributes::color_frame_counter_attribute, offset ), 1000 },
+        { make_attribute_parser( &md_point_cloud::color_sync_delta_us, md_point_cloud_attributes::color_sync_delta_attribute, offset ), -1234 },
+        { make_attribute_parser( &md_point_cloud::segmentation_mode, md_point_cloud_attributes::segmentation_mode_attribute, offset ), 1 },
+        { make_attribute_parser( &md_point_cloud::segmentation_classes, md_point_cloud_attributes::segmentation_classes_attribute, offset ), 5 },
+        { make_attribute_parser( &md_point_cloud::occlusion_removal, md_point_cloud_attributes::occlusion_removal_attribute, offset ), 1 } };
+
+    librealsense::frame f;
+    REQUIRE( f.additional_data.metadata_blob.size() >= offset + sizeof( m ) );
+
+    SECTION( "bits set: values reported, the delta sign-extended" )
+    {
+        m.flags = bit( md_point_cloud_attributes::color_frame_counter_attribute )
+                | bit( md_point_cloud_attributes::color_sync_delta_attribute )
+                | bit( md_point_cloud_attributes::segmentation_mode_attribute )
+                | bit( md_point_cloud_attributes::segmentation_classes_attribute )
+                | bit( md_point_cloud_attributes::occlusion_removal_attribute );
+        std::memcpy( f.additional_data.metadata_blob.data() + offset, &m, sizeof( m ) );
+        for( auto const & e : entries )
+        {
+            rs2_metadata_type value = 0;
+            REQUIRE( e.parser->find( f, &value ) );
+            CHECK( value == e.expected );
+        }
+    }
+
+    SECTION( "bits clear: not supported" )
+    {
+        m.flags = 0;
+        std::memcpy( f.additional_data.metadata_blob.data() + offset, &m, sizeof( m ) );
+        for( auto const & e : entries )
+            CHECK_FALSE( e.parser->find( f, nullptr ) );
+    }
+}
+
+TEST_CASE( "og and lpcl metadata parsers: segmentation fields share one key" )
+{
+    // Same chain as the sensor builds: OG registers first, the point cloud block (PCL and LPCL) second.
+    // Both blocks use bits 21 / 22 for mode / classes, so only the frame's md_type tells them apart.
+    // They overlay one union (md_mapping_mode), so each frame holds one block; LPCL shares the PCL block.
+    auto const og_offset = metadata_raw_mode_offset + offsetof( md_mapping_mode, intel_occupancy );
+    auto const pcl_offset = metadata_raw_mode_offset + offsetof( md_mapping_mode, intel_point_cloud );
+    md_layout_selecting_parser mode(
+        make_attribute_parser( &md_occupancy::segmentation_mode, md_occupancy_attributes::segmentation_mode_attribute, og_offset ),
+        make_attribute_parser( &md_point_cloud::segmentation_mode, md_point_cloud_attributes::segmentation_mode_attribute, pcl_offset ) );
+    md_layout_selecting_parser classes(
+        make_attribute_parser( &md_occupancy::segmentation_classes, md_occupancy_attributes::segmentation_classes_attribute, og_offset ),
+        make_attribute_parser( &md_point_cloud::segmentation_classes, md_point_cloud_attributes::segmentation_classes_attribute, pcl_offset ) );
+
+    md_occupancy og;
+    std::memset( &og, 0, sizeof( og ) );
+    og.header.md_type_id = md_type::META_DATA_INTEL_OCCUPANCY_ID;
+    og.header.md_size = sizeof( og );
+    og.version = 0x00020002;
+    og.segmentation_mode = 1;
+    og.segmentation_classes = 0x0A;
+
+    md_point_cloud pcl;
+    std::memset( &pcl, 0, sizeof( pcl ) );
+    pcl.header.md_type_id = md_type::META_DATA_INTEL_POINT_CLOUD_ID;
+    pcl.header.md_size = sizeof( pcl );
+    pcl.version = 0x00020002;
+    pcl.segmentation_mode = 2;  // FW sends 0 or 1: 2 only tells this block from the OG one
+    pcl.segmentation_classes = 0x05;
+
+    librealsense::frame f;
+    REQUIRE( f.additional_data.metadata_blob.size() >= og_offset + sizeof( og ) );
+    REQUIRE( f.additional_data.metadata_blob.size() >= pcl_offset + sizeof( pcl ) );
+    auto const flags_set = bit( md_occupancy_attributes::segmentation_mode_attribute )
+                         | bit( md_occupancy_attributes::segmentation_classes_attribute );
+    REQUIRE( flags_set == ( bit( md_point_cloud_attributes::segmentation_mode_attribute )
+                          | bit( md_point_cloud_attributes::segmentation_classes_attribute ) ) );
+    rs2_metadata_type value = 0;
+
+    SECTION( "OG frame: reports the OG values" )
+    {
+        og.flags = flags_set;
+        std::memcpy( f.additional_data.metadata_blob.data() + og_offset, &og, sizeof( og ) );
+        REQUIRE( mode.find( f, &value ) );
+        CHECK( value == 1 );
+        REQUIRE( classes.find( f, &value ) );
+        CHECK( value == 0x0A );
+    }
+
+    SECTION( "LPCL / PCL frame (same md_point_cloud block): reports the point cloud values" )
+    {
+        pcl.flags = flags_set;
+        std::memcpy( f.additional_data.metadata_blob.data() + pcl_offset, &pcl, sizeof( pcl ) );
+        REQUIRE( mode.find( f, &value ) );
+        CHECK( value == 2 );
+        REQUIRE( classes.find( f, &value ) );
+        CHECK( value == 0x05 );
+    }
+
+    SECTION( "bits clear: not supported, whichever block the frame holds" )
+    {
+        std::memcpy( f.additional_data.metadata_blob.data() + og_offset, &og, sizeof( og ) );
+        CHECK_FALSE( mode.find( f, &value ) );
+        CHECK_FALSE( classes.find( f, &value ) );
+        std::memcpy( f.additional_data.metadata_blob.data() + pcl_offset, &pcl, sizeof( pcl ) );
+        CHECK_FALSE( mode.find( f, &value ) );
+        CHECK_FALSE( classes.find( f, &value ) );
+    }
 }

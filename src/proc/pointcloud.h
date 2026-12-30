@@ -3,6 +3,7 @@
 #pragma once
 
 #include "synthetic-stream.h"
+#include "calibration-change-tracker.h"
 #include <src/float3.h>
 
 
@@ -42,7 +43,6 @@ namespace librealsense
         optional_value<rs2_intrinsics>         _depth_intrinsics;
         optional_value<rs2_intrinsics>         _other_intrinsics;
         bool                                   _other_intrinsics_missing = false;
-        optional_value<float>                  _depth_units;
         optional_value<rs2_extrinsics>         _extrinsics;
         std::shared_ptr<occlusion_filter>      _occlusion_filter;
 
@@ -58,7 +58,6 @@ namespace librealsense
         rs2::frame process_depth_frame(const rs2::frame_source& source, const rs2::depth_frame& depth);
         void set_extrinsics();
 
-        stream_filter _prev_stream_filter;
-        std::shared_ptr< pointcloud > _registered_auto_calib_cb;
+        calibration_change_tracker _calibration;
     };
 }

@@ -47,6 +47,8 @@ namespace librealsense
         , _value( 0.f )
         , _sensor( sensor )
     {
+        if( auto hid = _sensor.lock() )
+            hid->set_default_imu_sensitivity( RS2_STREAM_ACCEL, _value );
     }
 
     void d500_hid_accel_sensitivity_option::set( float value )
@@ -62,6 +64,14 @@ namespace librealsense
         sensor->set_imu_sensitivity( RS2_STREAM_ACCEL, value );
         _value = value;
         _record_action( *this );
+    }
+
+    float d500_hid_accel_sensitivity_option::query() const
+    {
+        // Until the user sets a value, follow the FW (like DDS and GMSL do)
+        if( auto sensor = _sensor.lock() )
+            return sensor->query_imu_sensitivity( RS2_STREAM_ACCEL );
+        return _value;
     }
 
     bool d500_hid_accel_sensitivity_option::is_read_only() const
@@ -187,6 +197,32 @@ namespace librealsense
         readonly_option::set(value);
     }
 
+    tracker_overlay_option::tracker_overlay_option( std::shared_ptr< hw_monitor > hwm )
+        : option_base( option_range{ 0, 2, 1, 0 } )
+        , _hwm( hwm )
+    {
+    }
+
+    void tracker_overlay_option::set( float value )
+    {
+        auto hwm = _hwm.lock();
+        if( ! hwm )
+            throw camera_disconnected_exception( "Cannot set the tracker overlay: the device is gone" );
+        hwm->send( command( ds::d500_fw_cmd::TRACKER_OVERLAY, SET_OVERLAY_STATE, int( value ) ) );
+        _recording_function( *this );
+    }
+
+    float tracker_overlay_option::query() const
+    {
+        auto hwm = _hwm.lock();
+        if( ! hwm )
+            throw camera_disconnected_exception( "Cannot query the tracker overlay: the device is gone" );
+        auto res = hwm->send( command( ds::d500_fw_cmd::TRACKER_OVERLAY, GET_OVERLAY_STATE ) );
+        if( res.empty() )
+            throw invalid_value_exception( "tracker overlay query returned no data" );
+        return res.front();
+    }
+
     d500_thermal_compensation_option::d500_thermal_compensation_option( std::shared_ptr< hw_monitor > hwm )
         : _hwm( hwm )
     {
@@ -209,34 +245,6 @@ namespace librealsense
                 throw wrong_api_call_sequence_exception( "hw monitor command for setting thermal compensation failed" );
             }
         }
-    }
-
-    dual_rgb_rectification_option::dual_rgb_rectification_option( std::shared_ptr< hw_monitor > hwm,
-                                                                  const std::weak_ptr< sensor_base > & ep )
-        : bool_option( false )
-        , _hwm( hwm )
-        , _sensor( ep )
-    {
-    }
-
-    void dual_rgb_rectification_option::set( float value )
-    {
-        auto strong_sensor = _sensor.lock();
-        if( ! strong_sensor )
-            throw invalid_value_exception( "Cannot set option as sensor is not alive" );
-
-        if( strong_sensor->is_streaming() )
-            throw std::runtime_error( "Cannot change dual RGB rectification while streaming!" );
-
-        // Validate before reaching FW, so a rejected value never changes the device state
-        if( ! is_valid( value ) )
-            throw invalid_value_exception( rsutils::string::from()
-                                           << "set(...) failed! " << value << " is not a valid value" );
-
-        command cmd( ds::d500_fw_cmd::CUSTOM_CMD, DUAL_RGB_RECTIFY_SUB_CMD, static_cast< uint32_t >( value ) );
-        _hwm->send( cmd );
-
-        bool_option::set( value );
     }
 
     d500_enable_aligned_depth_option::d500_enable_aligned_depth_option( const std::weak_ptr< uvc_sensor > & raw_ep )
@@ -284,15 +292,16 @@ namespace librealsense
             observer( aligned );
     }
 
-    // Full Passive Depth hands the laser and the AE policy to the firmware; an expired or unregistered mode
-    // option means the device has no such mode and nothing is gated.
+    // Full Passive Depth delivers only laser-off frames; an expired or unregistered mode option means the device
+    // has no such mode and nothing is gated.
     static bool in_full_passive_depth( const std::weak_ptr< passive_depth_mode_option > & mode )
     {
         auto strong = mode.lock();
         return strong && strong->is_full_passive();
     }
 
-    // Firmware applies these at stream start, so there is nothing for the user to change while streaming.
+    // The Passive Depth mode reconfigures the shared depth / dual-RGB pipeline, so it and the AE policy are set only
+    // with the streams stopped.
     static bool sensor_is_streaming( const std::weak_ptr< uvc_sensor > & ep )
     {
         auto sensor = ep.lock();
@@ -308,38 +317,44 @@ namespace librealsense
     {
     }
 
+    bool passive_depth_locked_option::alternating_while_streaming() const
+    {
+        auto mode = _passive_depth_mode.lock();
+        return mode && mode->is_alternating() && sensor_is_streaming( _raw_ep );
+    }
+
     void passive_depth_locked_option::set( float value )
     {
         if( in_full_passive_depth( _passive_depth_mode ) )
             throw invalid_value_exception( "Laser controls cannot be changed in Passive Depth mode 'Full'!" );
-        if( sensor_is_streaming( _raw_ep ) )
-            throw invalid_value_exception( "This control cannot be changed while streaming!" );
+        if( alternating_while_streaming() )
+            throw invalid_value_exception( "Emitter Enabled cannot be changed while streaming in Passive Depth mode 'Alternating'!" );
 
         proxy_option::set( value );
     }
 
     bool passive_depth_locked_option::is_read_only() const
     {
-        return in_full_passive_depth( _passive_depth_mode ) || sensor_is_streaming( _raw_ep ) || proxy_option::is_read_only();
+        return in_full_passive_depth( _passive_depth_mode ) || alternating_while_streaming() || proxy_option::is_read_only();
     }
 
     colored_ir_ae_policy_option::colored_ir_ae_policy_option( const std::weak_ptr< uvc_sensor > & raw_ep,
                                                               const std::map< float, std::string > & description_per_value,
-                                                              const std::weak_ptr< passive_depth_mode_option > & passive_depth_mode )
+                                                              std::function< bool() > laser_off )
         : uvc_xu_option< uint8_t >( raw_ep,
                                     ds::depth_xu,
                                     ds::d500_xu_id::COLORED_IR_AE_POLICY,
                                     "Auto exposure policy for sensor with both color and depth streams",
                                     description_per_value,
                                     false ) // Not settable while streaming
-        , _passive_depth_mode( passive_depth_mode )
+        , _laser_off( std::move( laser_off ) )
     {
     }
 
     void colored_ir_ae_policy_option::set( float value )
     {
-        if( value == RS2_COLORED_IR_AUTO_EXPOSURE_HYBRID && in_full_passive_depth( _passive_depth_mode ) )
-            throw invalid_value_exception( "Hybrid auto exposure is not available in Full Passive Depth!" );
+        if( value == RS2_COLORED_IR_AUTO_EXPOSURE_HYBRID && _laser_off() )
+            throw invalid_value_exception( "Hybrid auto exposure is not available in Full Passive Depth or without a projector!" );
 
         uvc_xu_option< uint8_t >::set( value );
     }
@@ -347,8 +362,11 @@ namespace librealsense
     option_range colored_ir_ae_policy_option::get_range() const
     {
         auto range = uvc_xu_option< uint8_t >::get_range();
-        if( in_full_passive_depth( _passive_depth_mode ) )
+        if( _laser_off() )
+        {
             range.max = RS2_COLORED_IR_AUTO_EXPOSURE_COLOR_PRIORITY;
+            range.def = std::min( range.def, range.max );  // the FW default is Hybrid
+        }
         return range;
     }
 
@@ -362,16 +380,17 @@ namespace librealsense
         : uvc_xu_option< uint8_t >( raw_ep,
                                     ds::depth_xu,
                                     ds::d500_xu_id::PASSIVE_DEPTH,
-                                    "Which exposure classes produce depth: active only, alternating active and passive, or passive only",
+                                    "Which depth frames are delivered: active (laser on) only, active and passive, or passive "
+                                    "(laser off) only. Set with the streams stopped",
                                     description_per_value,
                                     false ) // Not settable while streaming
-        , _full_passive( false )
+        , _mode( RS2_PASSIVE_DEPTH_MODE_DISABLED )
     {
         // Seeded here so the cache is valid from the start. The caller only builds this on firmware that
         // carries the control, so the guard is for a firmware that reports the version but not the XU.
         try
         {
-            _full_passive = ( uvc_xu_option< uint8_t >::query() == RS2_PASSIVE_DEPTH_MODE_FULL );
+            _mode = static_cast< int >( uvc_xu_option< uint8_t >::query() );
         }
         catch( const std::exception & )
         {
@@ -389,11 +408,11 @@ namespace librealsense
             // value we just wrote - the write itself succeeded, so it is the better of the two guesses.
             try
             {
-                _full_passive = ( uvc_xu_option< uint8_t >::query() == RS2_PASSIVE_DEPTH_MODE_FULL );
+                _mode = static_cast< int >( uvc_xu_option< uint8_t >::query() );
             }
             catch( const std::exception & e )
             {
-                _full_passive = ( value == RS2_PASSIVE_DEPTH_MODE_FULL );
+                _mode = static_cast< int >( value );
                 LOG_WARNING( "Passive Depth mode set but could not be read back: " << e.what() );
             }
         }

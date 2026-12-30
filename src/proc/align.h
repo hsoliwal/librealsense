@@ -3,14 +3,43 @@
 #pragma once
 
 #include "synthetic-stream.h"
+#include "calibration-change-tracker.h"
 
 #include <src/basics.h>
+#include <src/float3.h>
 #include <map>
 #include <utility>
 
 
 namespace librealsense
 {
+    // The index of the other-image pixel a depth pixel takes (its rectangle's bottom-right pixel), or -1 when the
+    // rectangle is not wholly inside the other image, so that depth pixels it only partly covers stay empty
+    inline int other_pixel_index( const int2 & top_left, const int2 & bottom_right, int width, int height )
+    {
+        if( top_left.x < 0 || top_left.y < 0 || bottom_right.x >= width || bottom_right.y >= height
+            || bottom_right.x < top_left.x || bottom_right.y < top_left.y )
+            return -1;
+        return bottom_right.y * width + bottom_right.x;
+    }
+
+    // Depth pixels to project and move at a time, so that the projected corners stay in the CPU cache.
+    // A multiple of 8, the number of pixels projected per SIMD iteration
+    constexpr int ALIGN_BLOCK_SIZE = 4096;
+
+    // One corner of each depth pixel in a block: its normalized coordinates on the depth camera, and its pixel on the other image
+    struct depth_pixel_corners
+    {
+        const float * x;
+        const float * y;
+        const int2 * other_pixels;
+    };
+
+    // Writes each depth pixel of a block over its whole footprint on the other image, keeping the nearest depth where they overlap
+    void move_depth_to_other( int count, const uint16_t * z_pixels, float depth_scale,
+        uint16_t * dest, const rs2_intrinsics & to, const rs2_extrinsics & from_to_other,
+        const depth_pixel_corners & top_left, const depth_pixel_corners & bottom_right );
+
     class LRS_EXTENSION_API align : public generic_processing_block
     {
     public:
@@ -46,7 +75,9 @@ namespace librealsense
 
         rs2_stream _to_stream_type;
         std::map<std::pair<stream_profile_interface*, stream_profile_interface*>, std::shared_ptr<rs2::video_stream_profile>> _align_stream_unique_ids;
+        calibration_change_tracker _calibration;
         rs2::stream_profile _source_stream_profile;
+        std::shared_ptr<stream_profile_interface> _depth_profile;
         float _depth_scale;
 
     private:

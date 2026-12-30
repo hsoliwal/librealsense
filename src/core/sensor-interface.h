@@ -9,6 +9,7 @@
 #include "supported-embedded-filters-interface.h"
 
 #include "tagged-profile.h"
+#include <src/librealsense-exception.h>
 #include <librealsense2/hpp/rs_types.hpp>
 
 #include <vector>
@@ -40,9 +41,26 @@ public:
     virtual stream_profiles const & get_raw_stream_profiles() const = 0;
 
     virtual void open( const stream_profiles & requests ) = 0;
+
+    // The formats the device can send a profile in, each of which this sensor converts into the profile's format; the
+    // default first. A sensor that converts nothing returns the profile's own format.
+    virtual std::vector< rs2_format > get_wire_formats( const stream_profile_interface & profile ) const;
+
+    // Opens these profiles, each converted from the wire format given for it (RS2_FORMAT_ANY: as open() would)
+    virtual void open_with_wire_formats( const stream_profiles & requests, const std::vector< rs2_format > & wire_formats );
+
     virtual void start( rs2_frame_callback_sptr callback ) = 0;
     virtual void stop() = 0;
     virtual void close() = 0;
+
+    // Closes only these streams while the others keep streaming
+    virtual void close_streams( const stream_profiles & )
+    {
+        throw wrong_api_call_sequence_exception( "Closing some of the streams is not supported by this sensor" );
+    }
+
+    // The streams running on the camera for this sensor
+    virtual stream_profiles get_camera_active_streams() const { return get_active_streams(); }
 
     virtual bool is_streaming() const = 0;
 

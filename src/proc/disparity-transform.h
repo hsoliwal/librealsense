@@ -8,9 +8,11 @@
 #include <librealsense2/hpp/rs_frame.hpp>
 #include <librealsense2/hpp/rs_processing.hpp>
 #include <src/core/depth-frame.h>
+#include <src/core/disparity-frame.h>
 #include <src/core/sensor-interface.h>
 #include <src/depth-sensor.h>
 #include "synthetic-stream.h"
+#include "calibration-change-tracker.h"
 
 namespace librealsense
 {
@@ -57,11 +59,13 @@ namespace librealsense
 
         bool                    _transform_to_disparity;
         rs2::stream_profile     _source_stream_profile;
+        calibration_change_tracker _calibration;
         rs2::stream_profile     _target_stream_profile;
         bool                    _update_target;
         bool                    _stereoscopic_depth;
         float                   _stereo_baseline_meter; // in meters
         float                   _d2d_convert_factor;
+        float                   _depth_units = 0.f;  // the units _d2d_convert_factor was computed for
         size_t                  _width, _height;
         size_t                  _bpp;
     };
@@ -108,12 +112,10 @@ namespace librealsense
             {
                 auto vp = f.get_profile().as<rs2::video_stream_profile>();
                 auto focal_lenght_mm = vp.get_intrinsics().fx;
-                const uint8_t fractional_bits = 5;
-                const uint8_t fractions = 1 << fractional_bits;
                 float depth_units = 0.001f;
                 if (f.as<rs2::depth_frame>())
                     depth_units = ((depth_frame*)f.get())->get_units();
-                info.d2d_convert_factor = (stereo_baseline_meter * focal_lenght_mm * fractions) / depth_units;
+                info.d2d_convert_factor = (stereo_baseline_meter * focal_lenght_mm * disparity_frame::SUBPIXEL_STEPS) / depth_units;
             }
 
             return info;

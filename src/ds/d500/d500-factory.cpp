@@ -20,15 +20,17 @@
 #include "d500-motion.h"
 #include "d500-safety.h"
 #include "d500-depth-mapping.h"
-#include "d500-object-detection.h"
+#include "d500-perception.h"
+#include "d500-pose.h"
 #include "d500-nn-loader.h"
+#include "d500-intent.h"
 #include "sync.h"
 #include <src/ds/ds-thermal-monitor.h>
 #include <src/ds/d500/d500-options.h>
 #include <src/ds/d500/d500-auto-calibration.h>
 #include <src/ds/features/decimation-filter-feature.h>
 #include <src/ds/features/temporal-filter-feature.h>
-#include <src/ds/features/hdrd-filter-feature.h>
+#include <src/ds/features/icr-filter-feature.h>
 
 #include <src/platform/platform-utils.h>
 
@@ -121,9 +123,9 @@ namespace librealsense
         : public d500_active
         , public d500_motion
         , public d500_dual_color
-        , public d500_object_detection
+        , public d500_perception
         , public d500_nn_loader
-        , public d500_depth_mapping
+        , public d500_intent_device
         , public ds_advanced_mode_base
         , public extended_firmware_logger_device
     {
@@ -135,37 +137,16 @@ namespace librealsense
             , d500_active( dev_info )
             , d500_motion( dev_info )
             , d500_dual_color( dev_info )
-            , d500_object_detection( dev_info )
+            , d500_perception( dev_info )
             , d500_nn_loader( dev_info )
-            , d500_depth_mapping( dev_info )
+            , d500_intent_device( dev_info )
             , ds_advanced_mode_base()
             , extended_firmware_logger_device( dev_info, d500_device::_hw_monitor, get_firmware_logs_command() )
         {
             ds_advanced_mode_base::initialize_advanced_mode( this );
+            register_segmentation_extrinsics( *_color_stream_1 );  // the only color stream that runs beside the mask
 
             register_dpp_embedded_filters();
-
-            // Dual-RGB rectification toggle. Depth and both color streams share the depth sensor here,
-            // so its streaming state gates the option.
-            if( ( get_pid() == ds::D585_2C_PID || get_pid() == ds::D585_2C_PROTO_PID )
-                && d500_device::_fw_version >= firmware_version( _is_mipi_device ? "7.59.46610.16541" : "7.58.46064.14668" ) )
-            {
-                auto rectification = std::make_shared< dual_rgb_rectification_option >( d500_device::_hw_monitor,
-                                                                                        get_raw_depth_sensor() );
-                try
-                {
-                    // FW keeps the setting across SDK restarts and offers no read command, so write the
-                    // default once to keep the reported value in sync with the device.
-                    rectification->set( rectification->get_range().def );
-                }
-                catch( const std::exception & e )
-                {
-                    LOG_WARNING( "Dual RGB rectification not available: " << e.what() );
-                    rectification.reset();
-                }
-                if( rectification )
-                    get_depth_sensor().register_option( RS2_OPTION_DUAL_RGB_RECTIFICATION, rectification );
-            }
         }
 
         std::shared_ptr<matcher> create_matcher(const frame_holder& frame) const override
@@ -173,7 +154,7 @@ namespace librealsense
 
             std::vector< std::shared_ptr< stream_interface > > streams = { _depth_stream, _left_ir_stream, _right_ir_stream,
                                                                            _color_stream_1, _color_stream_2,
-                                                                           _object_detection_stream };
+                                                                           _object_detection_stream, _custom_nn_stream };
             d500_depth_mapping::add_streams_if_active( streams );
             add_motion_streams( _ds_motion_common, streams );
             return create_default_matcher( streams );
@@ -202,9 +183,10 @@ namespace librealsense
         {
             std::vector<tagged_profile> tags;
 
-            // The shared-imager default is 25 fps on USB; MIPI publishes no 25 fps profiles, so 30 there.
+            // USB uses 25 to keep laser light out of color in alternating exposure. MIPI has no 25 fps profiles,
+            // and a camera without a projector has no leak, so both use 30.
             // MIPI also requires accel and gyro at equal fps, USB uses 100 for accel.
-            int video_fps = _is_mipi_device ? 30 : 25;
+            int video_fps = _is_mipi_device || ! has_projector() ? 30 : 25;
             int accel_fps = _is_mipi_device ? static_cast< int >( odr::IMU_FPS_200 ) : static_cast< int >( odr::IMU_FPS_100 );
 
             tags.push_back({ RS2_STREAM_DEPTH, -1, 1280, 720, RS2_FORMAT_Z16, video_fps, profile_tag::PROFILE_TAG_SUPERSET | profile_tag::PROFILE_TAG_DEFAULT });
@@ -226,9 +208,9 @@ namespace librealsense
         : public d500_active
         , public d500_color
         , public d500_motion
-        , public d500_object_detection
+        , public d500_perception
         , public d500_nn_loader
-        , public d500_depth_mapping
+        , public d500_intent_device
         , public ds_advanced_mode_base
         , public extended_firmware_logger_device
     {
@@ -240,13 +222,14 @@ namespace librealsense
             , d500_active( dev_info )
             , d500_color( dev_info, RS2_FORMAT_NV12 )
             , d500_motion( dev_info )
-            , d500_object_detection( dev_info )
+            , d500_perception( dev_info )
             , d500_nn_loader( dev_info )
-            , d500_depth_mapping( dev_info )
+            , d500_intent_device( dev_info )
             , ds_advanced_mode_base()
             , extended_firmware_logger_device( dev_info, d500_device::_hw_monitor, get_firmware_logs_command() )
         {
             ds_advanced_mode_base::initialize_advanced_mode( this );
+            register_segmentation_extrinsics( *_color_stream );
 
             register_dpp_embedded_filters();
         }
@@ -255,10 +238,20 @@ namespace librealsense
         {
 
             std::vector< std::shared_ptr< stream_interface > > streams = { _depth_stream, _left_ir_stream, _right_ir_stream, _color_stream,
-                                                                           _object_detection_stream };
+                                                                           _object_detection_stream, _custom_nn_stream };
             d500_depth_mapping::add_streams_if_active( streams );
             add_motion_streams( _ds_motion_common, streams );
+            add_pose_stream_if_present( streams );
             return create_default_matcher( streams );
+        }
+
+        // The pose has a rate of its own
+        bool contradicts( const stream_profile_interface * a, const std::vector< stream_profile > & others ) const override
+        {
+            std::vector< stream_profile > no_pose;
+            std::copy_if( others.begin(), others.end(), std::back_inserter( no_pose ),
+                          []( const stream_profile & sp ) { return sp.stream != RS2_STREAM_POSE; } );
+            return device::contradicts( a, no_pose );
         }
 
         std::vector<tagged_profile> get_profiles_tags() const override
@@ -286,8 +279,7 @@ namespace librealsense
         : public d500_active
         , public d500_color
         , public d500_motion
-        , public d500_object_detection
-        , public d500_depth_mapping
+        , public d500_perception
         , public ds_advanced_mode_base
         , public extended_firmware_logger_device
     {
@@ -299,12 +291,12 @@ namespace librealsense
             , d500_active( dev_info )
             , d500_color( dev_info, RS2_FORMAT_M420 )
             , d500_motion( dev_info )
-            , d500_object_detection( dev_info )
-            , d500_depth_mapping( dev_info )
+            , d500_perception( dev_info )
             , ds_advanced_mode_base()
             , extended_firmware_logger_device( dev_info, d500_device::_hw_monitor, get_firmware_logs_command() )
         {
             ds_advanced_mode_base::initialize_advanced_mode( this );
+            register_segmentation_extrinsics( *_color_stream );
 
             register_dpp_embedded_filters();
         }
@@ -313,7 +305,7 @@ namespace librealsense
         {
 
             std::vector< std::shared_ptr< stream_interface > > streams = { _depth_stream, _left_ir_stream, _right_ir_stream, _color_stream,
-                                                                           _object_detection_stream };
+                                                                           _object_detection_stream, _custom_nn_stream };
             d500_depth_mapping::add_streams_if_active( streams );
             add_motion_streams( _ds_motion_common, streams );
             return create_default_matcher( streams );
@@ -417,11 +409,11 @@ namespace librealsense
         : public d500_active
         , public d500_color
         , public d500_motion
-        , public d500_object_detection
-        , public d500_depth_mapping
+        , public d500_perception
         , public ds_advanced_mode_base
         , public extended_firmware_logger_device
         , public eth_config_device
+        , public d500_nn_loader
     {
     public:
         rs555_device( std::shared_ptr< const d500_info > dev_info )
@@ -431,13 +423,14 @@ namespace librealsense
             , d500_active( dev_info )
             , d500_color( dev_info, RS2_FORMAT_YUYV )
             , d500_motion( dev_info )
-            , d500_object_detection( dev_info )
-            , d500_depth_mapping( dev_info )
+            , d500_perception( dev_info )
             , ds_advanced_mode_base()
             , extended_firmware_logger_device( dev_info, d500_device::_hw_monitor, get_firmware_logs_command() )
+            , d500_nn_loader( dev_info )
         {
             eth_config_device::init( static_cast< debug_interface * >( this ) );
             ds_advanced_mode_base::initialize_advanced_mode( this );
+            register_segmentation_extrinsics( *_color_stream );
 
             auto & depth_sensor = get_depth_sensor();
             group_multiple_fw_calls(depth_sensor, [&]()
@@ -468,11 +461,10 @@ namespace librealsense
                     dynamic_cast< d500_depth_sensor & >( depth_sensor ), _is_mipi_device ) );
             }
 
-            // Improved Close Range Control composite option - D555 only, same FW gate as
-            // above. Formerly the scalar "Improved Close Range Depth" (now retired).
-            if( d500_device::_fw_version >= firmware_version( "7.58.45911.14188" ) )
+            // Improved Close Range Control composite option
+            if( d500_device::_fw_version >= icr_filter_feature::MIN_FW )
             {
-                register_feature( std::make_shared< hdrd_filter_feature >(
+                register_feature( std::make_shared< icr_filter_feature >(
                     *this, dynamic_cast< d500_depth_sensor & >( depth_sensor ), _is_mipi_device ) );
             }
         }
@@ -481,7 +473,7 @@ namespace librealsense
         {
 
             std::vector< std::shared_ptr< stream_interface > > streams = { _depth_stream, _left_ir_stream, _right_ir_stream, _color_stream,
-                                                                           _object_detection_stream };
+                                                                           _object_detection_stream, _custom_nn_stream };
             d500_depth_mapping::add_streams_if_active( streams );
             add_motion_streams( _ds_motion_common, streams );
             return create_default_matcher( streams );
@@ -580,11 +572,11 @@ namespace librealsense
                     hwm_devices.push_back( hwm );
                 }
 
+                chosen.insert( chosen.end(), devices.begin(), devices.end() );
                 auto info = std::make_shared< d500_info >( ctx,
                                                            std::move( devices ),
                                                            std::move( hwm_devices ),
                                                            std::move( hids ) );
-                chosen.insert( chosen.end(), devices.begin(), devices.end() );
                 results.push_back( info );
             }
         }

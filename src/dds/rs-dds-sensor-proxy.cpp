@@ -27,16 +27,20 @@
 #include <src/image.h>
 
 #include <src/proc/color-formats-converter.h>
+#include <src/proc/h264-decoder.h>
 #include <src/proc/y16-10msb-to-y16.h>
 #include <src/proc/rotation-filter.h>
 
 #include <rsutils/string/nocase.h>
+#include <rsutils/deferred.h>
 #include <rsutils/json.h>
 
 #include <dds/rs-dds-device-proxy.h>
 #include <dds/rs-dds-embedded-decimation-filter.h>
 #include <dds/rs-dds-embedded-temporal-filter.h>
 #include <dds/rs-dds-embedded-close-range-filter.h>
+#include <dds/rs-dds-close-range-control.h>
+#include <src/ds/features/icr-filter-feature.h>
 
 #include <src/ds/ds-private.h>
 
@@ -137,6 +141,7 @@ void dds_sensor_proxy::register_converters()
     std::set< int > y16_indexes;
     std::set< int > jpeg_indexes;
     std::set< int > z16_indexes;
+    std::set< int > h264_indexes;
     for( auto & stream : streams() )
     {
         for( auto & profile : stream.second->profiles() )
@@ -150,6 +155,8 @@ void dds_sensor_proxy::register_converters()
                     jpeg_indexes.insert( stream.first.index );
                 else if( vsp->encoding().to_rs2() == RS2_FORMAT_Z16 )
                     z16_indexes.insert( stream.first.index );
+                else if( vsp->encoding().to_rs2() == RS2_FORMAT_H264 )
+                    h264_indexes.insert( stream.first.index );
         }
     }
 
@@ -170,6 +177,28 @@ void dds_sensor_proxy::register_converters()
             RS2_FORMAT_YUYV,
             { RS2_FORMAT_YUYV, RS2_FORMAT_RGB8, RS2_FORMAT_Y8, RS2_FORMAT_RGBA8, RS2_FORMAT_BGR8, RS2_FORMAT_BGRA8 },
             RS2_STREAM_COLOR ) );
+
+    // Before JPEG on purpose: the two share a stream and a geometry, and both can produce RGB8, so the one
+    // registered first wins the tie. H.264 costs far less bandwidth, so it is the better source where we can
+    // decode it; where we cannot, nothing here targets RGB8 and JPEG takes over.
+    if( h264_indexes.size() > 0 )
+    {
+        // Passthrough, so an application can take the access units and decode them itself. Offered
+        // on every platform - it needs no decoder.
+        for( int index : h264_indexes )
+            _formats_converter.register_converter(
+                processing_block_factory::create_id_pbf( RS2_FORMAT_H264, RS2_STREAM_COLOR, index ) );
+
+        // Decoding to RGB8 is only offered where the platform has a decoder
+        if( h264_decoder::is_supported() )
+        {
+            std::vector< stream_profile > target_profiles;
+            for( int index : h264_indexes )
+                target_profiles.push_back( { RS2_FORMAT_RGB8, RS2_STREAM_COLOR, index } );
+            _formats_converter.register_converter( { { RS2_FORMAT_H264, RS2_STREAM_COLOR } }, target_profiles,
+                                                   []() { return std::make_shared< h264_decoder >( RS2_FORMAT_RGB8 ); } );
+        }
+    }
 
     if( jpeg_indexes.size() > 0 )
     {
@@ -341,13 +370,33 @@ realdds::dds_stream_profiles dds_sensor_proxy::find_dds_profiles( const libreals
     return realdds_profiles;
 }
 
+std::vector< rs2_format > dds_sensor_proxy::get_wire_formats( const stream_profile_interface & profile ) const
+{
+    if( get_format_conversion() == format_conversion::raw )
+        return super::get_wire_formats( profile );
+    auto const p = to_profile( &profile );
+    for( auto & sp : get_stream_profiles() )
+        if( to_profile( sp.get() ) == p )
+            return _formats_converter.get_source_formats( sp );
+    throw invalid_value_exception( "Not a stream profile of " + get_name() );
+}
+
+
+void dds_sensor_proxy::open_with_wire_formats( const stream_profiles & requests, const std::vector< rs2_format > & wire_formats )
+{
+    _requested_wire_formats = requested_wire_formats( *this, requests, wire_formats );
+    rsutils::deferred clear( [this] { _requested_wire_formats.clear(); } );
+    open( requests );
+}
+
+
 void dds_sensor_proxy::open( const stream_profiles & profiles )
 {
     _active_converted_profiles = profiles;
     auto source_profiles = profiles; // Start with user requested profiles
     if( get_format_conversion() != format_conversion::raw )
     {
-        _formats_converter.prepare_to_convert( profiles );
+        _formats_converter.prepare_to_convert( profiles, _requested_wire_formats );
         source_profiles = _formats_converter.get_active_source_profiles(); // Override with profiles that should be opened on the device
     }
     // TODO - register processing block options?
@@ -888,17 +937,38 @@ public:
 
 namespace {
 
-// WORKAROUND: Remove once the firmware ships the new name.
-// Options are matched to rs2_option by name, and the firmware still publishes this one under its former name.
-// Only the match is translated - the option keeps the device's name, which is what set/query-option carry.
-std::string const & sdk_option_name( std::string const & device_name )
+// WORKAROUND: Remove once the firmware ships the new names.
+// The firmware still publishes these under their former names; this gives the name it is expected to publish.
+std::string const & current_option_name( std::string const & device_name )
 {
     static std::map< std::string, std::string > const renamed = {
         { "Align Depth", "Enable Aligned Depth" },
+        { "Object Distance", "ObjectDetection_Distance" },
     };
 
     auto it = renamed.find( device_name );
     return it != renamed.end() ? it->second : device_name;
+}
+
+// Options are matched to rs2_option by name. The firmware names a stream's control <Stream>_<Control>
+// (ObjectDetection_Distance), which is the SDK's "<Stream> <Control>" (Object Detection Distance).
+// Only the match is translated - the option keeps the device's name, which is what set/query-option carry.
+// Such an option is owned by its stream, set in owner; it is left untouched otherwise.
+std::string sdk_option_name( realdds::dds_option const & option, rs2_stream & owner )
+{
+    auto const & name = current_option_name( option.get_name() );
+    if( auto stream = option.stream() )
+    {
+        auto prefix = stream->name();
+        prefix.erase( std::remove( prefix.begin(), prefix.end(), ' ' ), prefix.end() );
+        prefix += '_';
+        if( name.compare( 0, prefix.size(), prefix ) == 0 )
+        {
+            owner = to_rs2_stream_type( stream->type_string() );
+            return std::string( rs2_stream_to_string( owner ) ) + ' ' + name.substr( prefix.size() );
+        }
+    }
+    return name;
 }
 
 }  // namespace
@@ -907,7 +977,8 @@ std::string const & sdk_option_name( std::string const & device_name )
 void dds_sensor_proxy::add_option( std::shared_ptr< realdds::dds_option > option )
 {
     bool const ok_if_there = true;
-    auto option_id = options_registry::register_option_by_name( sdk_option_name( option->get_name() ), ok_if_there );
+    rs2_stream owner = RS2_STREAM_ANY;
+    auto option_id = options_registry::register_option_by_name( sdk_option_name( *option, owner ), ok_if_there );
 
     if( ! is_valid( option_id ) )
     {
@@ -948,6 +1019,8 @@ void dds_sensor_proxy::add_option( std::shared_ptr< realdds::dds_option > option
 
     register_option( option_id, opt );
     _options_watcher.register_option( option_id, opt );
+    if( owner != RS2_STREAM_ANY )
+        _option_owners[option_id] = owner;
 
     if( std::dynamic_pointer_cast< realdds::dds_rect_option >( option ) && option->get_name() == "Region of Interest" )
     {
@@ -958,6 +1031,13 @@ void dds_sensor_proxy::add_option( std::shared_ptr< realdds::dds_option > option
         roi->set_roi_method( std::make_shared< dds_option_roi_method >( opt ) );
         _roi_support = roi;
     }
+}
+
+
+rs2_stream dds_sensor_proxy::get_option_stream( rs2_option option ) const
+{
+    auto it = _option_owners.find( option );
+    return it == _option_owners.end() ? RS2_STREAM_ANY : it->second;
 }
 
 
@@ -1062,6 +1142,13 @@ rs2_frame_callback_sptr dds_sensor_proxy::get_frames_callback() const
 
 void dds_sensor_proxy::add_embedded_filter( std::shared_ptr< realdds::dds_embedded_filter > embedded_filter )
 {
+    if( ! _embedded_filter_names.insert( embedded_filter->get_name() ).second )
+    {
+        // Filter might already be added by another stream of this sensor, in that case, we just ignore it.
+        LOG_DEBUG( "embedded filter '" << embedded_filter->get_name() << "' already exists in sensor '" << get_name() << "'" );
+        return;
+    }
+
     std::shared_ptr< embedded_filter_interface > rs_embedded_filter = nullptr;
     if (auto decimation_filter = std::dynamic_pointer_cast< dds_decimation_filter >(embedded_filter) )
     {
@@ -1093,7 +1180,9 @@ void dds_sensor_proxy::add_embedded_filter( std::shared_ptr< realdds::dds_embedd
             });
         rs_embedded_filter = filter;
     }
-    else if (auto close_range_filter = std::dynamic_pointer_cast< dds_close_range_filter >(embedded_filter))
+    // Older FW publishes Enable/Downscale/Disparity Shift/Threshold only, exposed as scalar options
+    else if( std::dynamic_pointer_cast< dds_close_range_filter >( embedded_filter )
+             && ! find_dds_option_by_name( embedded_filter->get_options(), "Mode" ) )
     {
         rs_embedded_filter = std::make_shared< rs_dds_embedded_close_range_filter >(
             embedded_filter,
@@ -1106,6 +1195,21 @@ void dds_sensor_proxy::add_embedded_filter( std::shared_ptr< realdds::dds_embedd
             {
                 return _dev->query_embedded_filter(embedded_filter);
             });
+    }
+    else if (auto close_range_filter = std::dynamic_pointer_cast< dds_close_range_filter >(embedded_filter))
+    {
+        // All parameters as rs2_icr_control. Same feature as USB, only the transport of the payload differs
+        auto feature = std::make_shared< icr_filter_feature >(
+            *_owner,
+            *this,
+            std::make_shared< rs_dds_close_range_control >( embedded_filter,
+                                                            [=]( json options_value )
+                                                            {
+                                                                // The local values get cached as part of the reply
+                                                                _dev->set_embedded_filter( embedded_filter, std::move( options_value ) );
+                                                            } ) );
+        _owner->register_feature( feature );
+        rs_embedded_filter = feature->get_filter();
     }
     else
     {

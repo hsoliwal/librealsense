@@ -28,6 +28,13 @@ namespace librealsense
                 _streams_to_disable.erase(position); //means the element was found
         }
 
+        void config::set_wire_format( rs2_stream stream, int index, rs2_format wire_format )
+        {
+            std::lock_guard< std::mutex > lock( _mtx );
+            _resolved_profile.reset();
+            _wire_formats[{ stream, index }] = wire_format;  // ANY too: it overrides one named for any index
+        }
+
         void config::enable_all_stream()
         {
             std::lock_guard<std::mutex> lock(_mtx);
@@ -106,6 +113,7 @@ namespace librealsense
         util::config config::filter_stream_requests(const stream_profiles& profiles) const
         {
             util::config config;
+            config.set_wire_formats( _wire_formats );
             if (!_streams_to_disable.empty())
             {
                 for (auto prof : profiles)
@@ -143,6 +151,7 @@ namespace librealsense
         {
             util::config config;
             util::config filtered_config;
+            config.set_wire_formats( _wire_formats );
 
             //if the user requested all streams
             if (_enable_all_streams)
@@ -190,17 +199,6 @@ namespace librealsense
         {
             std::lock_guard<std::mutex> lock(_mtx);
             _resolved_profile.reset();
-
-            // D5xx device point cloud, Phase 1: the pipeline opens Depth first and FW rejects PCL while Depth runs
-            auto requested = [this]( rs2_stream s )
-            {
-                for( auto && r : _stream_requests )
-                    if( r.first.first == s )
-                        return true;
-                return false;
-            };
-            if( requested( RS2_STREAM_POINT_CLOUD ) && requested( RS2_STREAM_DEPTH ) )
-                throw invalid_value_exception( "Point Cloud and Depth cannot be streamed together; enable one of them" );
 
             std::shared_ptr< librealsense::device_interface > requested_device = pipe->get_device();
             if(! requested_device )
