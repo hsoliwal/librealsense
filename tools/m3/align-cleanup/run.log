@@ -1,0 +1,16 @@
+PASS start start expected stops 0
+LDD_DIVERGE scale start->scale expected stops 1
+LDD_DIVERGE align start->scale->align expected stops 1
+PASS wait start->scale->align->wait->stop expected stops 1
+PASS render start->scale->align->wait->render->stop expected stops 1
+PASS normal start->scale->align->wait->render->stop expected stops 1
+baseline=1
+align-depth2color 04fb13b1e9498ae574cdbe901ea722fd92030ab0 -> b8f95f4cc5fb2aced04874e3acd14665607761d1 changed True
+align-depth2color b8f95f4cc5fb2aced04874e3acd14665607761d1 -> b8f95f4cc5fb2aced04874e3acd14665607761d1 changed False
+PASS start start expected stops 0
+PASS scale start->scale->stop expected stops 1
+PASS align start->scale->align->stop expected stops 1
+PASS wait start->scale->align->wait->stop expected stops 1
+PASS render start->scale->align->wait->render->stop expected stops 1
+PASS normal start->scale->align->wait->render->stop expected stops 1
+result=0
